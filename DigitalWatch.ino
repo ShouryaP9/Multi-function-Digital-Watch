@@ -1,7 +1,7 @@
 // Multi-function Digital Watch - base firmware
 // Board: XIAO_ESP32S3, USB CDC On Boot: Enabled
 // Libraries: Adafruit GFX, Adafruit ST7735 and ST7789
-// Not included yet: haptics, battery monitoring, calculator.
+// Not included yet: haptics, battery monitoring.
 
 #include <SPI.h>
 #include <Wire.h>
@@ -20,6 +20,7 @@
 #include "esp_timer.h"
 #include "driver/gpio.h"
 #include "secrets.h"
+#include "calc_font.h"
 
 // ---------------- Settings you may want to change ----------------
 const bool ENABLE_LIGHT_SLEEP = false;   // set false while debugging over USB Serial
@@ -60,7 +61,7 @@ const uint16_t ORANGE = 0xFC60, GREY = 0x4208, LIGHTGREY = 0xAD55;
 const uint16_t BLUE = 0x1B7B, PINK = 0xF809;   // PINK is #fc034e
 
 // ---------------- State ----------------
-enum Screen { WATCH, HOME, STOPWATCH, TIMER, SETTINGS, APPEARANCE, BATTERY, HAPTICS };
+enum Screen { WATCH, HOME, STOPWATCH, TIMER, SETTINGS, APPEARANCE, BATTERY, HAPTICS, CALCULATOR };
 Screen screen = WATCH;
 bool screenOn = false;
 bool wristSession = false;   // true if the current screen-on came from a wrist raise
@@ -299,7 +300,8 @@ const int TIMER_MAX[3] = {23, 59, 59};
 // Which on-screen item is highlighted in the stopwatch and timer apps
 enum { F_NONE = -1, F_HOUR, F_MIN, F_SEC, F_MAIN, F_RESET,
        F_BACK, F_APPEARANCE, F_BATTERY, F_HAPTICS,
-       F_TIMECOLOR, F_DAYCOLOR, F_DATECOLOR, F_BOLD, F_LOWPOWER, F_THRESHOLD };
+       F_TIMECOLOR, F_DAYCOLOR, F_DATECOLOR, F_BOLD, F_LOWPOWER, F_THRESHOLD,
+       F_DISPLAY, F_KEY0 };   // calculator keys are F_KEY0 + their position in CALC_KEYS
 int focusItem = F_NONE;
 bool editing = false;        // true while UP/DOWN are changing a timer box
 
@@ -456,7 +458,7 @@ void drawWatch() {
   centerText(buf, nullptr, 232, &FreeSans12pt7b, colorAt(dateColor));
 }
 
-// Home: 6 icons on a hexagon. 0 = stopwatch, 1 = timer, 2 = settings, 3-5 = placeholders.
+// Home: 6 icons on a hexagon. 0 = stopwatch, 1 = timer, 2 = settings, 3 = calculator, 4-5 = placeholders.
 const int ICONS = 6, R_SMALL = 28, R_BIG = 36;
 int selected = 0;
 int radius[ICONS] = {R_BIG, R_SMALL, R_SMALL, R_SMALL, R_SMALL, R_SMALL};
@@ -477,7 +479,7 @@ void drawHome() {
     int x = 120 + lroundf(82 * cosf(a));
     int y = 160 + lroundf(82 * sinf(a));
     int r = radius[i];
-    canvas.fillCircle(x, y, r, i < 2 ? ORANGE : GREY);
+    canvas.fillCircle(x, y, r, i < 2 ? ORANGE : (i == 3 ? 0x231D : GREY));
     if (i == 0) {          // stopwatch: round face, crown, side button, hand
       canvas.drawCircle(x, y + 2, r / 2, WHITE);
       canvas.drawCircle(x, y + 2, r / 2 - 1, WHITE);
@@ -497,6 +499,13 @@ void drawHome() {
       }
       canvas.fillCircle(x, y, r / 2, WHITE);
       canvas.fillCircle(x, y, r / 5, GREY);
+    } else if (i == 3) {   // calculator: body, display, six keys
+      int hw = r * 2 / 5, hh = r / 2 + 2;
+      canvas.fillRoundRect(x - hw, y - hh, 2 * hw + 1, 2 * hh + 1, 3, WHITE);
+      canvas.fillRect(x - hw + 3, y - hh + 3, 2 * hw - 5, hh / 2, 0x231D);
+      for (int row = 0; row < 2; row++)
+        for (int col = -1; col <= 1; col++)
+          canvas.fillRect(x + col * (hw - 3) - 1, y + 1 + row * (hh / 2 - 1), 3, 3, 0x231D);
     }
   }
 }
@@ -685,6 +694,284 @@ void drawHaptics() {
   drawBack();
 }
 
+// ---------------- Calculator ----------------
+// Keys are listed column by column, which is also the order UP/DOWN move through them.
+// n = +/-, b = backspace, / * - + are the operators.
+const char CALC_KEYS[] = "C7410n852b963./*-+=";
+const uint8_t CALC_COL[] = {0,0,0,0,0, 1,1,1,1, 2,2,2,2,2, 3,3,3,3,3};
+const uint8_t CALC_ROW[] = {0,1,2,3,4, 0,1,2,3, 0,1,2,3,4, 0,1,2,3,4};
+const int CALC_COUNT = 19;
+
+// The whole calculation is kept as text, such as "6*9" or "12+~3".
+// '-' means subtract, '~' is the negative sign of a number.
+const int CALC_MAX = 100;                 // longest calculation
+char calcExpr[CALC_MAX + 24] = "0";
+bool calcDone = true;                     // showing a result, so a digit starts over
+bool calcError = false;
+int calcScroll = 0;                       // characters hidden off the right edge
+
+void calcClear() {
+  strcpy(calcExpr, "0");
+  calcDone = true; calcError = false; calcScroll = 0;
+}
+
+// Is the character at i an operator? (the + or - inside "1e+20" is not)
+bool calcIsOp(int i) {
+  return strchr("+-*/", calcExpr[i]) && !(i > 0 && calcExpr[i - 1] == 'e');
+}
+
+// Where the number currently being typed begins
+int calcNumberStart() {
+  for (int i = (int)strlen(calcExpr) - 1; i >= 0; i--)
+    if (calcIsOp(i)) return i + 1;
+  return 0;
+}
+
+// Reads one number and moves the pointer past it
+double calcRead(const char *&p) {
+  double sign = 1;
+  if (*p == '~') { sign = -1; p++; }
+  char *end;
+  double v = strtod(p, &end);
+  p = end;
+  return sign * v;
+}
+
+// Multiply and divide happen before add and subtract
+double calcEvaluate() {
+  const char *p = calcExpr;
+  double total = 0, sign = 1, term = calcRead(p);
+  while (*p) {
+    char op = *p++;
+    double n = calcRead(p);
+    if (op == '*') term *= n;
+    else if (op == '/') term = (n == 0) ? NAN : term / n;   // divide by zero = Error
+    else {
+      total += sign * term;
+      sign = (op == '+') ? 1 : -1;
+      term = n;
+    }
+  }
+  return total + sign * term;
+}
+
+void calcShowResult(double v) {
+  calcDone = true;
+  if (!isfinite(v)) { strcpy(calcExpr, "Error"); calcError = true; return; }
+  if (v == 0) v = 0;   // turns -0 into 0
+  snprintf(calcExpr, sizeof(calcExpr), "%.10g", v);
+  if (strlen(calcExpr) > 15) snprintf(calcExpr, sizeof(calcExpr), "%.8g", v);
+  if (calcExpr[0] == '-') calcExpr[0] = '~';
+}
+
+void calcAppend(char c) {
+  size_t len = strlen(calcExpr);
+  if (len >= CALC_MAX) return;
+  calcExpr[len] = c;
+  calcExpr[len + 1] = 0;
+}
+
+void calcPress(char k) {
+  calcScroll = 0;
+  if (k == 'C') { calcClear(); return; }
+  bool digit = (k >= '0' && k <= '9');
+  if (calcError) {                 // after an error, only a new number gets you out
+    if (!digit && k != '.') return;
+    calcClear();
+  }
+  int len = strlen(calcExpr);
+  int start = calcNumberStart();
+  char *number = calcExpr + start;          // the number being typed (may be empty)
+  int digits = 0;
+  for (char *c = number; *c; c++) if (isdigit((unsigned char)*c)) digits++;
+
+  if (digit || k == '.') {
+    if (calcDone) { calcExpr[0] = 0; calcDone = false; number = calcExpr; digits = 0; }
+    if (strchr(number, 'e')) return;        // can't type onto something like 1e+20
+    if (digit) {
+      if (!strcmp(number, "0") || !strcmp(number, "~0")) calcExpr[strlen(calcExpr) - 1] = k;
+      else if (digits < 10) calcAppend(k);
+    } else if (!strchr(number, '.') && digits < 10) {
+      if (digits == 0) calcAppend('0');
+      calcAppend('.');
+    }
+  } else if (k == 'n') {                    // flip the sign of the current number
+    if (number[0] == '~') memmove(number, number + 1, strlen(number));
+    else if (len < CALC_MAX) { memmove(number + 1, number, strlen(number) + 1); number[0] = '~'; }
+    if (!calcExpr[0]) strcpy(calcExpr, "0");
+  } else if (k == 'b') {
+    if (calcDone) return;                   // don't chop digits off a result
+    if (strchr(number, 'e')) *number = 0;   // remove a huge number all at once
+    else calcExpr[len - 1] = 0;
+    if (!calcExpr[0]) calcClear();
+  } else {                                  // = or an operator
+    // drop an unfinished ending, such as "6+" or "6+~"
+    while (len > 0 && (calcExpr[len - 1] == '~' || calcIsOp(len - 1))) calcExpr[--len] = 0;
+    if (len == 0) { strcpy(calcExpr, "0"); }
+    if (k == '=') calcShowResult(calcEvaluate());
+    else { calcAppend(k); calcDone = false; }
+  }
+}
+
+// The text for the display: spaces around operators so it is easy to read
+void calcDisplayText(char *out) {
+  int n = 0;
+  for (int i = 0; calcExpr[i]; i++) {
+    char c = calcExpr[i];
+    if (calcIsOp(i)) { out[n++] = ' '; out[n++] = c; out[n++] = ' '; }
+    else out[n++] = (c == '-') ? '~' : c;   // a minus inside 1e-07
+  }
+  out[n] = 0;
+}
+
+constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+const uint16_t CALC_BG = rgb(10, 18, 40), CALC_SCREEN = rgb(16, 28, 61), CALC_UTIL = rgb(58, 74, 120),
+               CALC_NUM = rgb(79, 85, 99), CALC_OPER = rgb(37, 99, 235), CALC_EQUALS = rgb(59, 130, 246),
+               CALC_FOCUS = rgb(125, 211, 252);
+
+// The symbols the fonts don't have, drawn around the key's center
+void drawKeySymbol(char k, int cx, int cy) {
+  if (k == '+' || k == '-' || k == '/') canvas.fillRect(cx - 8, cy - 1, 17, 3, WHITE);
+  if (k == '+') canvas.fillRect(cx - 1, cy - 8, 3, 17, WHITE);
+  if (k == '/') { canvas.fillRect(cx - 1, cy - 7, 3, 3, WHITE); canvas.fillRect(cx - 1, cy + 5, 3, 3, WHITE); }
+  if (k == '*') {
+    // Slanted lines look thinner or jagged if drawn pixel by pixel, so blend the edges:
+    // each pixel gets more white the closer it is to a diagonal. Gives the same 3 px weight.
+    for (int dy = -7; dy <= 7; dy++)
+      for (int dx = -7; dx <= 7; dx++) {
+        if (abs(dx) + abs(dy) > 13) continue;             // trims the four tips
+        float d = min(abs(dx - dy), abs(dx + dy)) * 0.7071f;   // distance to nearest diagonal
+        float c = 2.0f - d;                               // 1 = solid white, 0 = untouched
+        if (c <= 0) continue;
+        if (c > 1) c = 1;
+        canvas.drawPixel(cx + dx, cy + dy, rgb(37 + 218 * c, 99 + 156 * c, 235 + 20 * c));
+      }
+  }
+  if (k == '=') { canvas.fillRect(cx - 8, cy - 5, 17, 3, WHITE); canvas.fillRect(cx - 8, cy + 3, 17, 3, WHITE); }
+  if (k == 'n') {   // plus over minus
+    canvas.fillRect(cx - 6, cy - 5, 13, 2, WHITE);
+    canvas.fillRect(cx - 1, cy - 10, 2, 12, WHITE);
+    canvas.fillRect(cx - 6, cy + 6, 13, 2, WHITE);
+  }
+  if (k == 'b') {   // backspace: the X is centered in the square part of the tag
+    for (int t = 0; t < 2; t++) {
+      canvas.drawLine(cx - 13 + t, cy, cx - 5 + t, cy - 9, WHITE);
+      canvas.drawLine(cx - 13 + t, cy, cx - 5 + t, cy + 9, WHITE);
+    }
+    canvas.fillRect(cx - 5, cy - 9, 19, 2, WHITE);
+    canvas.fillRect(cx - 5, cy + 8, 19, 2, WHITE);
+    canvas.fillRect(cx + 12, cy - 9, 2, 19, WHITE);
+    for (int i = 0; i < 2; i++) {
+      canvas.drawLine(cx + i - 2, cy - 4, cx + 6 + i, cy + 4, WHITE);
+      canvas.drawLine(cx + i - 2, cy + 4, cx + 6 + i, cy - 4, WHITE);
+    }
+  }
+}
+
+const CalcGlyph *calcGlyph(const CalcFont &font, char c) {
+  for (int i = 0; i < CALC_GLYPH_COUNT; i++)
+    if (font.glyphs[i].c == c) return &font.glyphs[i];
+  return nullptr;
+}
+
+int calcTextWidth(const CalcFont &font, const char *text) {
+  int width = 0;
+  for (; *text; text++)
+    if (const CalcGlyph *g = calcGlyph(font, *text)) width += g->advance;
+  return width;
+}
+
+// White text with smooth edges: each pixel is mixed with whatever is already behind it
+void drawCalcText(const CalcFont &font, int x, int baseline, const char *text) {
+  for (; *text; text++) {
+    const CalcGlyph *g = calcGlyph(font, *text);
+    if (!g) continue;
+    for (int i = 0; i < g->w * g->h; i++) {
+      uint8_t pair = font.pixels[g->start + i / 2];
+      int a = (i % 2) ? (pair & 0x0F) : (pair >> 4);   // 0 = empty, 15 = solid
+      if (!a) continue;
+      int px = x + g->left + i % g->w, py = baseline + g->top + i / g->w;
+      uint16_t back = canvas.getPixel(px, py);
+      int r = back >> 11, gr = (back >> 5) & 0x3F, b = back & 0x1F;
+      r += (31 - r) * a / 15;
+      gr += (63 - gr) * a / 15;
+      b += (31 - b) * a / 15;
+      canvas.drawPixel(px, py, (r << 11) | (gr << 5) | b);
+    }
+    x += g->advance;
+  }
+}
+
+const int CALC_TEXT_W = 204;   // room for text inside the display
+
+bool calcOverflows() {
+  char text[3 * CALC_MAX + 40];
+  calcDisplayText(text);
+  return !calcDone && calcTextWidth(calcDisplayFont, text) > CALC_TEXT_W;
+}
+
+// Right aligned. A long calculation shows its right-hand end unless you scroll.
+void drawCalcDisplay() {
+  char text[3 * CALC_MAX + 40];
+  calcDisplayText(text);
+  const CalcFont *font = &calcDisplayFont;
+  if (calcDone && calcTextWidth(*font, text) > CALC_TEXT_W) font = &calcKeyFont;   // long result
+
+  int len = strlen(text);
+  int fits = CALC_TEXT_W / font->glyphs[0].advance;   // every character is the same width
+  int hidden = max(0, len - fits);
+  if (!editing) calcScroll = 0;
+  calcScroll = constrain(calcScroll, 0, hidden);
+
+  char view[24];
+  snprintf(view, sizeof(view), "%.*s", min(fits, len), text + hidden - calcScroll);
+  drawCalcText(*font, 221 - calcTextWidth(*font, view), 47 + font->capHeight / 2, view);
+
+  // little arrows show there is more to see on that side
+  uint16_t arrow = editing ? WHITE : CALC_FOCUS;
+  if (calcScroll < hidden) canvas.fillTriangle(11, 47, 15, 42, 15, 52, arrow);
+  if (calcScroll > 0) canvas.fillTriangle(229, 47, 225, 42, 225, 52, arrow);
+
+  if (focusItem == F_DISPLAY) {   // blue ring = highlighted, white ring = scrolling
+    uint16_t ring = editing ? WHITE : CALC_FOCUS;
+    canvas.drawRoundRect(8, 7, 224, 64, 11, ring);
+    canvas.drawRoundRect(7, 6, 226, 66, 12, ring);
+  }
+}
+
+void drawCalculator() {
+  canvas.fillRoundRect(0, 0, 240, 320, 14, CALC_BG);
+  canvas.fillRoundRect(9, 8, 222, 62, 10, CALC_SCREEN);
+
+  drawCalcDisplay();
+
+  for (int i = 0; i < CALC_COUNT; i++) {
+    char k = CALC_KEYS[i];
+    int x = 9 + CALC_COL[i] * 57, y = 78 + CALC_ROW[i] * 47;
+    int keyW = (k == '0') ? 108 : 51;      // zero is double width
+    uint16_t fill = CALC_NUM;
+    if (CALC_ROW[i] == 0) fill = CALC_UTIL;
+    if (CALC_COL[i] == 3) fill = (k == '=') ? CALC_EQUALS : CALC_OPER;
+    canvas.fillRoundRect(x, y, keyW, 42, 10, fill);
+
+    if (focusItem == F_KEY0 + i) {         // light blue ring with a thin dark gap
+      canvas.drawRoundRect(x, y, keyW, 42, 10, CALC_BG);
+      canvas.drawRoundRect(x - 1, y - 1, keyW + 2, 44, 11, CALC_FOCUS);
+      canvas.drawRoundRect(x - 2, y - 2, keyW + 4, 46, 12, CALC_FOCUS);
+    }
+
+    if (isdigit((unsigned char)k) || k == 'C' || k == '.') {
+      char label[2] = {k, 0};
+      drawCalcText(calcKeyFont, x + (keyW - calcTextWidth(calcKeyFont, label)) / 2,
+                   y + 21 + calcKeyFont.capHeight / 2, label);
+    } else {
+      drawKeySymbol(k, x + keyW / 2, y + 21);
+    }
+  }
+}
+
 void render() {
   canvas.fillScreen(BLACK);
   if (screen == WATCH) drawWatch();
@@ -694,7 +981,8 @@ void render() {
   else if (screen == SETTINGS) drawSettings();
   else if (screen == APPEARANCE) drawAppearance();
   else if (screen == BATTERY) drawBatterySettings();
-  else drawHaptics();
+  else if (screen == HAPTICS) drawHaptics();
+  else drawCalculator();
   tft.drawRGBBitmap(0, 0, canvas.getBuffer(), 240, 320);
   lastDraw = millis();
   dirty = false;
@@ -735,6 +1023,15 @@ void moveFocus(int step) {
   static const int LOOKS[] = {F_BACK, F_TIMECOLOR, F_DAYCOLOR, F_DATECOLOR, F_BOLD};
   static const int POWER[] = {F_BACK, F_LOWPOWER, F_THRESHOLD};
   static const int BACK_ONLY[] = {F_BACK};
+
+  if (screen == CALCULATOR) {   // 19 keys, already in column order
+    // -1 is the display, which sits above C and can be picked only when there's more to scroll
+    int lowest = calcOverflows() ? -1 : 0;
+    int at = (focusItem < F_DISPLAY) ? (step > 0 ? 0 : CALC_COUNT - 1)
+                                     : constrain(focusItem - F_KEY0 + step, lowest, CALC_COUNT - 1);
+    focusItem = F_KEY0 + at;
+    return;
+  }
 
   const int *list = BUTTONS;
   int count = 2;
@@ -843,6 +1140,7 @@ void handleInput() {
       if (sel && selected == 0) openScreen(STOPWATCH);
       if (sel && selected == 1) openScreen(TIMER);
       if (sel && selected == 2) openScreen(SETTINGS);
+      if (sel && selected == 3) openScreen(CALCULATOR);
       break;
 
     case STOPWATCH:
@@ -873,6 +1171,19 @@ void handleInput() {
         if (dn) moveFocus(1);
       }
       if (sel) pressSettings();
+      break;
+
+    case CALCULATOR:   // hold UP or DOWN to move quickly
+      if (editing) {   // scrolling a long calculation: UP = left, DOWN = right
+        if (up || upMore) calcScroll++;
+        if (dn || dnMore) calcScroll--;
+        if (sel) editing = false;
+      } else {
+        if (up || upMore) moveFocus(-1);
+        if (dn || dnMore) moveFocus(1);
+        if (sel && focusItem == F_DISPLAY) editing = true;
+        else if (sel && focusItem >= F_KEY0) calcPress(CALC_KEYS[focusItem - F_KEY0]);
+      }
       break;
   }
 }
